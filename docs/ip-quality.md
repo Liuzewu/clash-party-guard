@@ -1,6 +1,20 @@
 # 自动检测 IP 品质
 
-自动检测是可选功能。开启后，守护程序会在后台轮流检查候选节点：启动独立的 Mihomo 进程，通过该节点读取各目标服务看到的出口 IP，再查询第三方的 `trust_score`。多个目标返回的分数取较低值，作为节点比较的参考。
+自动检测默认关闭。开启后，守护程序会在后台轮流检查候选节点。它启动独立的 Mihomo 进程，通过候选节点读取目标服务看到的出口 IP，再向第三方查询该 IP 的 `trust_score`。
+
+## 按服务单独评分
+
+为不同服务建立独立的策略组和守护配置，在各自的 `ip_quality` 中设置 `service_scope`。每个策略组只选一项。
+
+| 配置值 | 默认读取出口的服务 | 评分用途 |
+|---|---|---|
+| `chatgpt` | ChatGPT | GPT / Codex 组，只参考 ChatGPT 出口 |
+| `claude` | Claude | Claude 组，只参考 Claude 出口 |
+| `generic` | Cloudflare | 通用出口参考，其他应用的实际出口可能不同 |
+
+即使两个组使用同一个节点，GPT 和 Claude 的评分也互相独立。指定服务暂时无法评分时，该项记为未知。变更评分范围会使旧缓存失效，重新采样后才会有分数。若手动指定 `--state-dir`，请为每个组使用不同的目录。
+
+已有配置可以省略 `service_scope`。此时沿用原有的合并逻辑，默认检测 ChatGPT 和 Claude，取两者中较低的分数。配置了 `trace_urls` 时则取所列服务的最低分。
 
 ## 准备
 
@@ -23,15 +37,16 @@
 
 节点名称需要与 Mihomo 策略组中的名称一致。如果节点来自单独的 provider，可使用 `identity_command` 调用本机加载程序，输出含 `proxies` 数组的 JSON；`identity_command` 与 `node_config_path` 二选一。每次采样前和提交结果前都会重读来源。程序无法独立复现依赖 `dialer-proxy` 或外部插件的节点，这类节点会跳过评分。
 
-节点文件可能包含凭据，保留在本机，不要提交到公开仓库。检测时会向对应服务发送该节点的出口 IP：默认先访问 ChatGPT 和 Claude 的 trace，再将取得的 IP 发往 Net.Coffee 查询。检测使用独立进程与本机临时监听端口，缓存记录节点配置和出口的哈希、时间及评分，不保存明文 IP 或节点参数。
+节点文件可能包含凭据，保留在本机，不要提交到公开仓库。检测时，对应服务能看到该节点的出口 IP。程序默认将取得的 IP 发往 Net.Coffee 查询。检测使用独立进程与本机临时监听端口，缓存记录节点配置和出口的哈希、服务名、时间及评分，不保存明文 IP 或节点参数。
 
 ## 开启
 
-在自己的守护配置中加入 `ip_quality`，把路径换成本机实际路径：
+以下以 GPT 组为例。在自己的守护配置中加入 `ip_quality`，把路径换成本机实际路径。
 
 ```json
 "ip_quality": {
   "enabled": true,
+  "service_scope": "chatgpt",
   "node_config_path": "/absolute/path/to/private-nodes.json",
   "core_path": "/absolute/path/to/mihomo",
   "interval_seconds": 21600,
@@ -56,6 +71,6 @@ python3 -m clash_guard --config config.json --dry-run
 
 评分缓存位于状态目录的 `ip-quality.json`。默认每个节点六小时后可再次采样，评分有效期为 24 小时；临时网络错误依次等待 15 分钟、1 小时和 6 小时，其他失败通常等待 6 小时。超时、403、字段缺失和失效数据均视为未知。自定义有效期时，同时调整 `ip_quality.quality_max_age` 和配置顶层的 `quality_max_age`，实际有效期取两者中较短的值，单位为秒。
 
-`trace_urls` 可设置 1–4 个名称到 HTTPS URL 的映射；每个 URL 须返回包含 `ip=...` 行的文本。`lookup_base` 可指定兼容接口的 HTTPS 地址，接口需接受附在路径后的 IP，并返回包含 0–100 数值型 `trust_score` 的 JSON。可通过 `curl_path` 指定 `curl`。
+若要自定义 `trace_urls`，设置了 `service_scope` 时只能填写同名的一项，例如 `"trace_urls": {"generic": "https://trace.example/exit"}`。未设置范围时可以填写 1–4 项。每个 HTTPS URL 须返回包含 `ip=...` 行的文本。`lookup_base` 可指定兼容接口的 HTTPS 地址，接口需接受附在路径后的 IP，并返回包含 0–100 数值型 `trust_score` 的 JSON。可通过 `curl_path` 指定 `curl`。
 
 检测结果来自第三方，不能当作 OpenAI 或 Anthropic 的官方账号评分。节点参数变化后，旧评分会失效。出口 IP 变化须等下次采样发现；发现变化后会撤销旧评分，直至取得新评分。实际账号登录与业务体验仍需要自行验证。

@@ -64,6 +64,72 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(sampler.sample_blocking(['Example A']))
         self.assertEqual(sampler.scores()['Example A']['score'], 72)
 
+    def test_scoped_defaults_probe_only_the_named_exit_and_never_fall_back(self):
+        services = {'chatgpt': 'https://chatgpt.com/cdn-cgi/trace',
+                    'claude': 'https://claude.ai/cdn-cgi/trace',
+                    'generic': 'https://www.cloudflare.com/cdn-cgi/trace'}
+        self.assertEqual(set(validate_settings(self.settings)['trace_urls']), {'chatgpt', 'claude'})
+        for scope, url in services.items():
+            with self.subTest(scope=scope):
+                settings = validate_settings(dict(self.settings, service_scope=scope))
+                self.assertEqual(settings['trace_urls'], {scope: url})
+                with mock.patch('clash_guard.ip_quality._isolated_core', return_value=contextlib.nullcontext('mock')), \
+                        mock.patch('clash_guard.ip_quality._http', return_value=(403, b'')) as request:
+                    with self.assertRaises(QualityError):
+                        _assess(self.nodes[0], settings, self.fail)
+                    request.assert_called_once_with(settings, 'mock', url, mock.ANY)
+
+    def test_scope_must_match_custom_trace_key_exactly(self):
+        trace = 'https://trace.example/trace'
+        for scope in ('', 'unknown', [], True, None):
+            with self.subTest(scope=scope), self.assertRaises(ValueError):
+                validate_settings(dict(self.settings, service_scope=scope))
+        for traces in ({'claude': trace}, {'chatgpt': trace, 'generic': trace}):
+            with self.subTest(traces=traces), self.assertRaises(ValueError):
+                validate_settings(dict(self.settings, service_scope='chatgpt', trace_urls=traces))
+        configured = dict(self.settings, service_scope='generic', trace_urls={'generic': trace})
+        self.assertEqual(validate_settings(configured)['trace_urls'], {'generic': trace})
+
+    def test_scope_change_invalidates_score_and_retry_window(self):
+        values = {'chatgpt': 85, 'claude': 43, 'generic': 73}
+
+        def assess(node, settings, observed):
+            scope = settings['service_scope']
+            hashes = {scope: 'c' * 64}
+            observed(hashes)
+            return {'score': values[scope], 'ip_hash_by_site': hashes}
+
+        previous = self.sampler(self.success)
+        self.assertTrue(previous.sample_blocking(['Example A']))
+        for scope, expected in values.items():
+            sampler = self.sampler(assess, dict(self.settings, service_scope=scope))
+            self.assertEqual(sampler.scores(), {})
+            self.assertTrue(sampler.sample_blocking(['Example A']))
+            self.assertEqual(previous.scores(), {})
+            self.assertEqual(sampler.scores()['Example A']['score'], expected)
+            entry = json.loads(sampler.path.read_text(encoding='utf-8'))['nodes']['Example A']
+            self.assertEqual(entry['assessed_services'], [scope])
+            self.assertEqual(entry['aggregation'], 'single_service')
+            previous = sampler
+        self.now += 86401
+        self.assertEqual(previous.scores(), {})
+
+    def test_scope_rejects_mixed_or_mismatched_evidence(self):
+        options = dict(self.settings, service_scope='chatgpt')
+        sampler = self.sampler(self.success, options)
+        self.assertTrue(sampler.sample_blocking(['Example A']))
+        self.assertEqual(sampler.scores(), {})  # Mixed assessment.
+        self.now += 21600
+        self.hashes = {'chatgpt': 'a' * 64}
+        self.assertTrue(sampler.sample_blocking(['Example A']))
+        self.assertEqual(sampler.scores()['Example A']['score'], 72)
+        legacy = self.sampler(self.success, dict(self.settings, trace_urls=sampler.settings['trace_urls']))
+        self.assertEqual(legacy.scores(), {})  # Same trace, different policy.
+        state = json.loads(sampler.path.read_text(encoding='utf-8'))
+        state['nodes']['Example A']['ip_hash_by_site'] = {'claude': 'a' * 64}
+        sampler.path.write_text(json.dumps(state), encoding='utf-8')
+        self.assertEqual(sampler.scores(), {})
+
     def test_dynamic_loader_refreshes_new_nodes_and_changed_parameters(self):
         command = [sys.executable, '-c', 'import pathlib,sys;sys.stdout.write(pathlib.Path(sys.argv[1]).read_text())', str(self.node_file)]
         settings = {'enabled': True, 'identity_command': command, 'core_path': '/example/mihomo'}

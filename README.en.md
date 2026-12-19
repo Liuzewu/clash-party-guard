@@ -6,18 +6,23 @@ Monitor a Clash Party or Mihomo proxy group and switch to a working candidate wh
 
 The guard uses the Python standard library and talks to the Mihomo controller. You can use it as a standalone tool or adapt the checks and switching policy to your setup.
 
+## Independent selection in 0.2
+
+Use the same policy on multiple computers. Each device measures and switches locally, even when its peers are offline. The new mode checks two standbys, confirms failures in parallel and tries same-region options first. Elective moves require sustained improvements. Separate GPT and Claude scores and background delay refresh are optional.
+
+Existing configurations keep their behavior. To opt in, see the [independent example](examples/independent.json) and [setup guide](docs/independent.en.md). Replace the example hosts, node names and region map before connecting to a controller.
+
 ## Run the demo
 
 Python 3.9 or later is required. No third-party packages are needed:
 
 ```sh
-python3 examples/demo.py
+python3 examples/independent_demo.py
 ```
 
-The demo uses fictional nodes and simulated results. It shows how a failure leads to a suggested switch without connecting to a controller or the internet.
-The final `would_switch` event indicates a proposed switch; the demo does not change any selection.
+The demo runs entirely in memory. Watch `active` stay put after a transient timeout, move to a local spare and then cross regions when both local routes fail. It never contacts your controller or the internet. The [original preview demo](examples/demo.py) is still available.
 
-## Features
+## Classic mode and shared features
 
 - Check the selected node against configured service endpoints without switching on a brief failure.
 - Check candidates after failures meet both the count and duration thresholds, then recheck before switching.

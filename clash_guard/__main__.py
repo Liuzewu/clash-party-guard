@@ -11,6 +11,7 @@ import time
 from .api import Controller, ControllerError
 from .config import load
 from .core import Guard, eligible
+from .independent import region_allowed
 from .instance_lock import InstanceLock, InstanceRunning
 
 
@@ -26,6 +27,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     cfg = load(args.config)
     api = Controller(cfg['controller'], cfg.get('secret_env', 'CLASH_CONTROLLER_SECRET'))
+    if 'independent' in cfg:
+        api.probe_timeout_ms = 2600 if cfg['independent']['profile'] in ('telegram', 'social') else 2000
     if args.read_only:
         group = api.proxies().get(cfg['group'], {})
         if group.get('type') != 'Selector' or not isinstance(group.get('all'), list):
@@ -64,6 +67,7 @@ def _run(args, cfg, api, directory):
         sampler = QualitySampler(settings, directory)
     guard = Guard(api, cfg, state, switch=args.enable_switch, sleep=time.sleep, clock=time.time, coordination=coordinator)
     identity_sources = [source for source in (settings if settings and settings.get('enabled') else None,
+                         cfg.get('independent'),
                          coordination_config if coordination_config and coordination_config.get('enabled', True) else None)
                         if source and (source.get('node_config_path') or source.get('identity_command'))]
     if identity_sources:
@@ -84,13 +88,19 @@ def _run(args, cfg, api, directory):
     # a score after an earlier check. Never substitute old manual data for a
     # missing automatic result.
     guard.quality_provider = sampler.scores if sampler else (manual_quality if cfg.get('quality_file') else None)
+    cards = None
+    if cfg.get('refresh_cards') and not args.once:
+        from .cards import CardRefresh
+        cards = CardRefresh(Controller(cfg['controller'], cfg.get('secret_env', 'CLASH_CONTROLLER_SECRET')), cfg)
     previous_term = None
-    if sampler and threading.current_thread() is threading.main_thread():
+    if (sampler or cards) and threading.current_thread() is threading.main_thread():
         previous_term = signal.getsignal(signal.SIGTERM)
         def terminate(_signum, _frame):
             raise KeyboardInterrupt
         signal.signal(signal.SIGTERM, terminate)
     try:
+        if cards:
+            cards.start()
         while True:
             guard._refresh_quality()
             result = guard.step(time.time())
@@ -103,7 +113,7 @@ def _run(args, cfg, api, directory):
                     names = group.get('all', []) if isinstance(group, dict) else []
                     if isinstance(names, list):
                         now = time.time()
-                        names = [name for name in names if isinstance(name, str) and eligible(
+                        names = [name for name in names if isinstance(name, str) and region_allowed(cfg, name) and eligible(
                             name, proxies, now, cfg.get('health_url', 'https://www.gstatic.com/generate_204'),
                             cfg['excluded_name_patterns'], cfg.get('health_max_age', 300))]
                         sampler.sample_async(names)
@@ -122,6 +132,8 @@ def _run(args, cfg, api, directory):
                 return 1 if result['event'] == 'monitor_error' else 0
             time.sleep(max(1, result.get('wait', cfg['normal_interval'])))
     finally:
+        if cards:
+            cards.close()
         if sampler:
             sampler.close()
         if previous_term is not None:

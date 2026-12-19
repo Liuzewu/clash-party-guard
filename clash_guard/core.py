@@ -1,32 +1,34 @@
 """Selector monitoring, fallback, recovery and evidence-based review."""
-import datetime as dt
+import math
 import re
 import statistics
-from .api import ControllerError
+from .api import ControllerError, parse_timestamp as _stamp
 
 VIRTUAL = {'selector', 'urltest', 'fallback', 'loadbalance', 'relay', 'smart', 'direct', 'reject', 'rejectdrop', 'compatible', 'pass', 'dns'}
 
 
-def _stamp(value):
-    value = re.sub(r'(\.\d{6})\d+(?=(?:Z|[+-]\d\d:\d\d)$)', r'\1', value)
-    date = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
-    if date.tzinfo is None:
-        raise ValueError('timestamp has no timezone')
-    return date.timestamp()
+def selectable(name, proxies, excluded):
+    node = proxies.get(name, {})
+    if not isinstance(node, dict) or not isinstance(name, str):
+        return False
+    if not isinstance(node.get('type'), str):
+        return False
+    kind = re.sub(r'[-_ ]', '', node['type']).lower()
+    if not kind or kind in VIRTUAL or 'all' in node or node.get('name') != name:
+        return False
+    return not any(re.search(pattern, name, re.I) for pattern in excluded)
 
 
 def eligible(name, proxies, now, health_url, excluded, max_age=300):
-    node = proxies.get(name, {})
-    kind = re.sub(r'[-_ ]', '', str(node.get('type', ''))).lower()
-    if not kind or kind in VIRTUAL or 'all' in node or node.get('name') != name:
+    if not selectable(name, proxies, excluded):
         return False
-    if any(re.search(pattern, name, re.I) for pattern in excluded):
-        return False
+    node = proxies[name]
     try:
         evidence = node['extra'][health_url]
         last = evidence['history'][-1]
         delay, age = last['delay'], now - _stamp(last['time'])
-        return evidence.get('alive') is True and isinstance(delay, (int, float)) and not isinstance(delay, bool) and delay > 0 and 0 <= age <= max_age
+        return (evidence.get('alive') is True and type(delay) in (int, float)
+                and math.isfinite(delay) and delay > 0 and 0 <= age <= max_age)
     except (KeyError, TypeError, IndexError, ValueError):
         return False
 
@@ -99,6 +101,13 @@ class Guard:
         self.node_identity_provider = None
         self.identity_available = True
         self.identity_changed = False
+        self.local = None
+        if 'independent' in config:
+            from .independent import IndependentPolicy, validate
+            validate(config)
+            if coordination is not None:
+                raise ValueError('independent selection cannot use a coordinator')
+            self.local = IndependentPolicy(self)
         self.quality = {}
         self.state.setdefault('samples', {})
         self.state.setdefault('wins', {})
@@ -130,6 +139,8 @@ class Guard:
             affected.add(self.state['primary'])
         self.identity_changed = bool(affected)
         if affected:
+            if self.local:
+                self.local.reset()
             self.quality = {}
             archive = self.state.setdefault('retired_node_history', [])
             since = self.state.setdefault('node_identity_since', {})
@@ -172,6 +183,9 @@ class Guard:
 
     def _probe(self, name, now):
         delays = [self.api.probe(name, target) for target in self.config['targets']]
+        return self.record_probes(name, now, delays)
+
+    def record_probes(self, name, now, delays):
         ok = all(isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0 for d in delays)
         value = sum(delays) / len(delays) if ok else None
         if not self._known_identity(name):
@@ -275,8 +289,12 @@ class Guard:
             return 'selection_changed'
         if event == 'upgrade':
             self._refresh_quality()
+            if self.local:
+                ready = self.local.approved(current, candidate, self._now(now))
+            else:
+                ready = self._upgrade_ready(current, candidate, self._now(now))
             if (not self._quality_not_worse(quality_baseline, self._quality_snapshot(current, candidate, self._now(now))) or
-                    not self._upgrade_ready(current, candidate, self._now(now))):
+                    not ready):
                 self.state['wins'].pop(candidate, None)
                 return 'upgrade_cancelled'
         if not self.switch:
@@ -309,6 +327,8 @@ class Guard:
                 group = self._group(proxies)
                 current = group['now']
                 if current in self.config.get('follow_parent_groups', []) and current in group['all']:
+                    if self.local:
+                        self.local.reset()
                     parent = proxies.get(current, {})
                     valid = parent.get('type') == 'Selector'
                     seen = {self.config['group']}
@@ -343,6 +363,8 @@ class Guard:
                     return result
             return self._step(now)
         except (ControllerError, OSError, ValueError, KeyError, TypeError, IndexError):
+            if self.local:
+                self.local.reset()
             self.state['failures'] = 0
             self.state['failure_since'] = None
             self.state['recovery_since'] = None
@@ -353,14 +375,20 @@ class Guard:
         last = self.state.get('last_step')
         self.state['last_step'] = now
         if isinstance(last, (int, float)) and (now < last or now - last > max(120, self.config['normal_interval'] * 2)):
+            if self.local:
+                self.local.reset()
             self.state.update(failures=0, failure_since=None, recovery_since=None, grace_until=now + self.config['startup_grace'])
         if current not in group['all'] or current not in proxies or 'all' in proxies[current]:
             raise ControllerError('selected item is not a node')
         if not self.state.get('selected') or self.state['selected'] != current:
+            if self.local:
+                self.local.reset()
             self.state.update(selected=current, primary=current, selected_since=now, failures=0, failure_since=None, recovery_since=None, grace_until=now + self.config['startup_grace'], wins={})
             return {'event': 'selection_grace', 'wait': self.config['normal_interval'], 'selected': current}
         if now < self.state.get('grace_until', 0):
             return {'event': 'selection_grace', 'wait': self.config['normal_interval'], 'selected': current}
+        if self.local:
+            return self.local.step(current, group, proxies, now)
         if not self._probe(current, now):
             if not self.state.get('failures'):
                 self.state['failure_since'] = now

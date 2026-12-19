@@ -1,0 +1,21 @@
+{
+  "controller": "http://127.0.0.1:9090",
+  "secret_env": "CLASH_CONTROLLER_SECRET",
+  "group": "Example GPT",
+  "targets": [
+    {"url": "https://api.example.com/", "expected": "200"},
+    {"url": "https://web.example.org/", "expected": "200"}
+  ],
+  "health_url": "https://health.example.net/generate_204",
+  "normal_interval": 5,
+  "failure_interval": 2,
+  "startup_grace": 0,
+  "sampling_interval": 20,
+  "refresh_cards": true,
+  "independent": {
+    "profile": "gpt",
+    "regions": {"US A": "US", "US B": "US", "JP A": "JP", "HK A": "HK"},
+    "preferred_regions": ["US", "JP", "SG"],
+    "excluded_regions": ["HK", "TW"]
+  }
+}

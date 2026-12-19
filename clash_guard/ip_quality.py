@@ -23,6 +23,7 @@ from .identity import load_nodes
 
 TRACES = {'chatgpt': 'https://chatgpt.com/cdn-cgi/trace',
           'claude': 'https://claude.ai/cdn-cgi/trace'}
+SCOPED_TRACES = {**TRACES, 'generic': 'https://www.cloudflare.com/cdn-cgi/trace'}
 LOOKUP = 'https://ip.net.coffee/api/ip/lookup/'
 MAX_RESPONSE = 256 * 1024
 RETRY_DELAYS = (900, 3600, 21600)
@@ -65,11 +66,21 @@ def validate_settings(settings):
     if command and (not isinstance(command, list) or any(not isinstance(value, str) or not value for value in command)):
         raise ValueError('identity_command must be a nonempty argument list')
     result['lookup_base'] = _https(result.get('lookup_base', LOOKUP)).rstrip('/') + '/'
-    traces = result.get('trace_urls', TRACES)
+    # Legacy configurations may intentionally assess multiple services.
+    # A scoped selector must never request or blend a second service.
+    defaults = TRACES
+    if 'service_scope' in result:
+        scope = result['service_scope']
+        if not isinstance(scope, str) or scope not in SCOPED_TRACES:
+            raise ValueError('ip_quality.service_scope must be chatgpt, claude or generic')
+        defaults = {scope: SCOPED_TRACES[scope]}
+    traces = result.get('trace_urls', defaults)
     if not isinstance(traces, dict) or not traces or len(traces) > 4:
         raise ValueError('trace_urls must contain one to four service URLs')
     if any(not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', key) for key in traces):
         raise ValueError('invalid trace service name')
+    if 'service_scope' in result and set(traces) != set(defaults):
+        raise ValueError('trace_urls must contain only the selected service_scope')
     result['trace_urls'] = {key: _https(value) for key, value in traces.items()}
     for key, default, lower, upper in (('interval_seconds', 21600, 900, 604800),
                                         ('quality_max_age', 86400, 900, 604800),
@@ -263,6 +274,15 @@ def _isolated_core(settings, node):
             child.stop()
 
 
+def _aggregation(settings):
+    return 'single_service' if 'service_scope' in settings else 'minimum_across_services'
+
+
+def _valid_hashes(hashes, settings):
+    return (isinstance(hashes, dict) and set(hashes) == set(settings['trace_urls'])
+            and all(isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for v in hashes.values()))
+
+
 def _assess(node, settings, observed):
     """Read each service's own exit through an isolated node and assess each IP."""
     _node_allowed(node)
@@ -299,8 +319,9 @@ def _assess(node, settings, observed):
                     raise QualityError('score_unavailable')
                 lookup_cache[address] = float(score)
             scores[site] = lookup_cache[address]
-    return {'score': min(scores.values()), 'ip_hash_by_site': hashes,
-            'score_kind': 'third_party_trust_score', 'aggregation': 'minimum_across_services',
+    score = scores[settings['service_scope']] if 'service_scope' in settings else min(scores.values())
+    return {'score': score, 'ip_hash_by_site': hashes,
+            'score_kind': 'third_party_trust_score', 'aggregation': _aggregation(settings),
             'assessed_services': list(settings['trace_urls'])}
 
 
@@ -346,6 +367,8 @@ class QualitySampler:
         self.settings['_cancel_event'] = self._cancel
         if self.enabled:
             policy = {'trace_urls': self.settings['trace_urls'], 'lookup_base': self.settings['lookup_base']}
+            if 'service_scope' in self.settings:
+                policy['service_scope'] = self.settings['service_scope']
             self.policy_hash = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         self._thread = None
         self._thread_lock = threading.Lock()
@@ -396,6 +419,11 @@ class QualitySampler:
                 try:
                     matching = (entry.get('node_hash') == _identity(node)
                                 and entry.get('policy_hash') == self.policy_hash)
+                    if 'service_scope' in self.settings:
+                        if (entry.get('assessed_services') != [self.settings['service_scope']]
+                                or entry.get('aggregation') != 'single_service'
+                                or not _valid_hashes(entry.get('ip_hash_by_site'), self.settings)):
+                            continue
                     age = now - entry['observed_at']
                     if (matching and entry.get('status') == 'ok' and _number(entry.get('score'), 0, 100)
                             and _number(age, 0, self.settings['quality_max_age'])):
@@ -454,9 +482,7 @@ class QualitySampler:
             result = self.assessor(node, self.settings, lambda hashes: self._invalidate_changed(name, identity, hashes))
             _check_cancel(self.settings)
             hashes = result['ip_hash_by_site']
-            if (not isinstance(hashes, dict) or set(hashes) != set(self.settings['trace_urls'])
-                    or any(not isinstance(v, str) or re.fullmatch('[0-9a-f]{64}', v) is None for v in hashes.values())
-                    or not _number(result.get('score'), 0, 100)):
+            if not _valid_hashes(hashes, self.settings) or not _number(result.get('score'), 0, 100):
                 raise QualityError('invalid_assessment')
         except QualityError as exc:
             error = exc
@@ -488,7 +514,7 @@ class QualitySampler:
                                  ip_hash_by_site=result['ip_hash_by_site'],
                                  assessed_services=list(self.settings['trace_urls']),
                                  score_kind='third_party_trust_score',
-                                 aggregation='minimum_across_services', failures=0,
+                                 aggregation=_aggregation(self.settings), failures=0,
                                  next_due=now + self.settings['interval_seconds'])
                     entry.pop('reason', None)
                 self._write(state)

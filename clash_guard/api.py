@@ -2,6 +2,7 @@
 import datetime as dt
 import ipaddress
 import json
+import math
 import os
 import re
 import urllib.error
@@ -11,6 +12,19 @@ import urllib.request
 
 class ControllerError(RuntimeError):
     pass
+
+
+def parse_timestamp(value):
+    # Go emits a variable number of fractional digits. Python 3.9 only
+    # accepts certain widths and would reject valid measurements.
+    if not isinstance(value, str):
+        raise ValueError('missing timestamp')
+    stamp = re.sub(r'\.(\d+)(?=(?:Z|[+-]\d\d:\d\d)$)',
+                   lambda m: '.' + m[1][:6].ljust(6, '0'), value)
+    date = dt.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    if date.tzinfo is None:
+        raise ValueError('timestamp has no timezone')
+    return date.timestamp()
 
 
 class Controller:
@@ -24,6 +38,7 @@ class Controller:
         if p.scheme != 'http' or not local or p.path not in ('', '/') or p.query or p.username:
             raise ValueError('controller must be a local HTTP address')
         self.secret_env, self.timeout = secret_env, timeout
+        self.probe_timeout_ms = 4000
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _request(self, method, path, body=None):
@@ -49,15 +64,18 @@ class Controller:
 
     def proxies(self):
         code, data = self._request('GET', '/proxies')
-        if code != 200 or not isinstance(data.get('proxies'), dict):
+        if code != 200 or not isinstance(data, dict) or not isinstance(data.get('proxies'), dict):
             raise ControllerError('invalid proxy response')
         return data['proxies']
 
     def probe(self, name, target):
         node = urllib.parse.quote(name, safe='')
-        query = urllib.parse.urlencode({'url': target['url'], 'expected': str(target['expected']), 'timeout': 4000})
+        query = urllib.parse.urlencode({'url': target['url'], 'expected': str(target['expected']),
+                                        'timeout': self.probe_timeout_ms})
         started = dt.datetime.now(dt.timezone.utc).timestamp()
         code, result = self._request('GET', '/proxies/' + node + '/delay?' + query)
+        if not isinstance(result, dict):
+            raise ControllerError('invalid delay response')
         if (code, result.get('message')) in ((504, 'Timeout'), (503, 'An error occurred in the delay test')):
             return None
         if code != 200 or isinstance(result.get('delay'), bool) or not isinstance(result.get('delay'), (int, float)):
@@ -66,14 +84,13 @@ class Controller:
         try:
             evidence = details['extra'][target['url']]
             last = evidence['history'][-1]
-            stamp = re.sub(r'(\.\d{6})\d+(?=(?:Z|[+-]\d\d:\d\d)$)', r'\1', last['time'])
-            when = dt.datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+            when = parse_timestamp(last['time'])
             if code != 200 or details['name'] != name or not started - 1 <= when <= dt.datetime.now(dt.timezone.utc).timestamp() + 1:
                 raise ValueError('stale probe')
             delay = last['delay']
-            if evidence.get('alive') is True and isinstance(delay, (int, float)) and not isinstance(delay, bool) and delay > 0:
+            if evidence.get('alive') is True and type(delay) in (int, float) and math.isfinite(delay) and delay > 0:
                 return float(delay)
-            if evidence.get('alive') is False and delay == 0:
+            if evidence.get('alive') is False and type(delay) in (int, float) and delay == 0:
                 return None
         except (KeyError, IndexError, TypeError, ValueError) as e:
             raise ControllerError('missing probe evidence') from e

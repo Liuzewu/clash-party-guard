@@ -5,3 +5,12 @@ __pycache__/
 config.local.json
 *.log
 *.state.json
+*.sqlite*
+*.local.yaml
+*.local.yml
+.env
+.env.*
+/config.json
+/state.json
+/private/
+/observations/
